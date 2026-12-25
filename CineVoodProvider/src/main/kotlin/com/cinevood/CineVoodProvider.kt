@@ -27,7 +27,7 @@ import org.jsoup.Jsoup
 
 class CineVoodProvider : MainAPI() {
 
-    override var mainUrl = "https://new1.cinevood.plus"
+    override var mainUrl = "https://new4.cinevood.plus"
     override var name = "CineVood"
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries)
     override var lang = "en"
@@ -264,14 +264,15 @@ class CineVoodProvider : MainAPI() {
                 for (a in anchors) {
                     val href = a.attr("href").trim()
                     if (href.isEmpty()) continue
-                    // HubCloud moved hubcloud.pw -> hubcloud.mov (verified
-                    // live 2026-11-15 on the sibling HDHub4u fix; the
-                    // hubcloud.ist drive pages now link hubcloud.mov).
-                    // Accept any hubcloud TLD so the next move does not
-                    // break link collection again. Detail pages are
-                    // Cloudflare-403 from this VM, so the TLD CineVood
-                    // itself uses today is unverified — this accepts all.
-                    val hubId = Regex("hubcloud\\.[a-z]+/drive/([A-Za-z0-9]+)").find(href)
+                    // HubCloud moved hubcloud.pw -> hubcloud.mov, and the
+                    // path moved /drive/<code> -> /box/<code> (verified
+                    // live 2026-12-25 on new4.cinevood.plus detail pages:
+                    // every HubCloud button is hubcloud.mov/box/<code>,
+                    // zero /drive/ links — the old /drive/-only regex
+                    // collected no HubCloud entries, hence "No links
+                    // found"). Accept any hubcloud TLD and both paths so
+                    // the next move does not break collection again.
+                    val hubId = Regex("hubcloud\\.[a-z]+/(?:drive|box)/([A-Za-z0-9]+)").find(href)
                         ?.groupValues?.getOrNull(1)?.trim()
                     when {
                         hubId != null -> {
@@ -352,26 +353,24 @@ class CineVoodProvider : MainAPI() {
         } catch (e: Exception) { null }
     }
 
-    // Resolve a HubCloud file id to one entry PER SERVER on the gamerxyt
-    // page (FSL, FSLv2, PixelDrain, 10G), each with its direct file URL.
+    // Parse the HubCloud server-button page into one entry PER SERVER
+    // (FSL, FSLv2, PixelDrain, 10G), each with its direct file URL.
     // Buttons look like: <a href="..." ...>Download [FSL Server]</a>.
     // - FSL / FSLv2: the button href IS the R2 file URL (playable).
     //   R2 is NOT HEAD-checked: HEAD returns 403, but ranged GETs play.
+    //   The box flow's R2 href is HTML-escaped (&amp; in the signed
+    //   query) — unescape first or the signature params break.
     // - PixelServer: pixeldrain.dev/u/<id> -> api/file/<id>, HEAD-checked
     //   because some Pixeldrain links are DEAD (404).
     // - 10Gbps: pixel chain -> Google video file (see resolvePixel10G).
-    // - Buzz Server (fuckingfast.net) is a download page, not a stream.
+    // - Buzz/Gofile/MGT servers are download pages, not streams, skip.
     // If no PixelDrain came from a button, the first working Pixeldrain
     // mirror from the page is added (the button's file is often dead
     // while another mirror is alive). FALLBACK: if no server at all
     // parsed, the old behaviour — first R2 URL as a single "HubCloud"
     // entry — so playback never breaks.
-    private suspend fun resolveHubCloudServers(hubCode: String): List<HubServer> {
-        val hubUrl = "https://hubcloud.ist/drive/$hubCode"
-        val hubHtml = try { app.get(hubUrl, headers = browserHeaders).text } catch (e: Exception) { return emptyList() }
-        val gamerUrl = Regex("https?://gamerxyt\\.com/hubcloud\\.php\\?host=hubcloud&id=[A-Za-z0-9]+&token=[A-Za-z0-9]+")
-            .find(hubHtml)?.value ?: return emptyList()
-        val gamerHtml = try { app.get(gamerUrl, headers = browserHeaders).text } catch (e: Exception) { return emptyList() }
+    private suspend fun parseHubButtons(rawHtml: String): List<HubServer> {
+        val gamerHtml = rawHtml.replace("&amp;", "&")
         val out = mutableListOf<HubServer>()
         // Dedup on (server, url): FSL and FSLv2 sometimes point at the
         // same file URL — with URL-only dedup the second one was dropped
@@ -425,6 +424,40 @@ class CineVoodProvider : MainAPI() {
         return out
     }
 
+    // Resolve a HubCloud code to its server buttons.
+    // NEW box flow (verified live 2026-12-25): hubcloud.mov/box/<code>
+    // is a landing page whose <a id="download"> href is the same URL
+    // with a ?t=<token> query; GETting that returns the server-button
+    // page directly (FSLv2 R2 / PixelServer / Buzz / Gofile / MGT) —
+    // no gamerxyt hop anymore. The old /drive/<code> URL 404s for box
+    // codes, so the old chain resolved nothing ("No links found").
+    // Old drive flow kept as fallback for any /drive/ codes still
+    // floating around: hubcloud.ist/drive/<code> -> gamerxyt page.
+    private suspend fun resolveHubCloudServers(hubCode: String): List<HubServer> {
+        try {
+            val boxHtml = app.get(
+                "https://hubcloud.mov/box/$hubCode", headers = browserHeaders
+            ).text
+            val downloadUrl = Regex("id=\"download\"\\s+href=\"([^\"]+)\"")
+                .find(boxHtml)?.groupValues?.getOrNull(1)
+                ?.replace("&amp;", "&")?.trim()
+            if (!downloadUrl.isNullOrEmpty()) {
+                val page2 = app.get(downloadUrl, headers = browserHeaders).text
+                val servers = parseHubButtons(page2)
+                if (servers.isNotEmpty()) return servers
+            }
+        } catch (e: Exception) { /* fall through to the old drive flow */ }
+        return try {
+            val hubHtml = app.get(
+                "https://hubcloud.ist/drive/$hubCode", headers = browserHeaders
+            ).text
+            val gamerUrl = Regex("https?://gamerxyt\\.com/hubcloud\\.php\\?host=hubcloud&id=[A-Za-z0-9]+&token=[A-Za-z0-9]+")
+                .find(hubHtml)?.value ?: return emptyList()
+            val gamerHtml = app.get(gamerUrl, headers = browserHeaders).text
+            parseHubButtons(gamerHtml)
+        } catch (e: Exception) { emptyList() }
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -454,7 +487,7 @@ class CineVoodProvider : MainAPI() {
                                 type = ExtractorLinkType.VIDEO
                             ) {
                                 this.quality = entry.quality
-                                this.referer = "https://hubcloud.pw/"
+                                this.referer = "https://hubcloud.mov/"
                             }
                         )
                         found = true
